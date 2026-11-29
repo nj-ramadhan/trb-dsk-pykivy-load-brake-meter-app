@@ -1,5 +1,5 @@
 import datetime
-import os, sys, time
+import os, sys, time, math, hashlib
 import random
 import threading
 
@@ -23,6 +23,7 @@ Config.set('kivy', 'keyboard_mode', 'system')
 
 from kivy.logger import Logger
 from kivy.clock import Clock
+from kivy.properties import StringProperty
 from kivy.lang import Builder
 from kivy.core.window import Window
 from kivy.core.text import LabelBase
@@ -135,6 +136,15 @@ REGISTER_DATA_BRAKE_L = int(config['setting']['REGISTER_DATA_BRAKE_L']) # 1932 =
 REGISTER_DATA_BRAKE_R = int(config['setting']['REGISTER_DATA_BRAKE_R']) # 1942 = V1430
 MAX_LOAD_DATA = int(config['setting']['MAX_LOAD_DATA'])
 MAX_BRAKE_DATA = int(config['setting']['MAX_BRAKE_DATA'])
+# Uji rem: tekan MULAI -> (jeda) -> ukur selama BRAKE_ACQUISITION_TIME detik -> rata-rata nilai > BRAKE_MIN_VALUE
+BRAKE_START_DELAY = config.getfloat('setting', 'BRAKE_START_DELAY', fallback=0)
+BRAKE_ACQUISITION_TIME = config.getfloat('setting', 'BRAKE_ACQUISITION_TIME', fallback=2)
+BRAKE_SAMPLE_INTERVAL = max(0.05, config.getfloat('setting', 'BRAKE_SAMPLE_INTERVAL', fallback=0.1))
+BRAKE_MIN_VALUE = config.getfloat('setting', 'BRAKE_MIN_VALUE', fallback=0)
+# Faktor pengali hasil rem: hasil = rata-rata nilai PLC x pengali.
+# BRAKE_MULTIPLIER untuk rem utama, HANDBRAKE_MULTIPLIER untuk rem parkir (default = BRAKE_MULTIPLIER).
+BRAKE_MULTIPLIER = config.getfloat('setting', 'BRAKE_MULTIPLIER', fallback=1)
+HANDBRAKE_MULTIPLIER = config.getfloat('setting', 'HANDBRAKE_MULTIPLIER', fallback=BRAKE_MULTIPLIER)
 
 class _SimulatedModbusResponse:
     def __init__(self, value):
@@ -179,13 +189,18 @@ class SimulatedModbusClient:
 
     def write_register(self, address, value, slave=1):
         self._holding_registers[address] = value
-        return True
+        return _SimulatedModbusResponse(value)
 
     def write_coil(self, address, value, slave=1):
         self._coils[address] = value
-        return True
+        return _SimulatedModbusResponse(value)
 
-MODBUS_CLIENT = SimulatedModbusClient() if SIMULATION_MODE else ModbusTcpClient(MODBUS_IP_PLC)
+# Timeout & retries dibuat pendek supaya UI tidak "hang" lama saat PLC sibuk/menolak koneksi
+# (PLC yang sama juga dipakai aplikasi Speedo/Sideslip).
+MODBUS_TIMEOUT = 2
+MODBUS_RETRIES = 1
+MODBUS_CLIENT = SimulatedModbusClient() if SIMULATION_MODE else ModbusTcpClient(
+    MODBUS_IP_PLC, timeout=MODBUS_TIMEOUT, retries=MODBUS_RETRIES)
 
 _REGISTER_NAMES = {
     REGISTER_DATA_LOAD_L: 'LOAD_L',
@@ -195,24 +210,69 @@ _REGISTER_NAMES = {
 }
 _plc_was_connected = None  # None = status koneksi belum pernah dicek
 
-def modbus_read_register(address, count=1, slave=1):
-    """Baca 1 holding register dari PLC lewat koneksi Modbus yang sudah ada (persisten,
-    tidak connect/close di tiap panggilan). Return None kalau pembacaan gagal/error,
-    supaya pemanggil bisa membedakan 'gagal baca dari PLC' dari 'nilai valid tapi di luar rentang'.
-    Setiap percobaan baca (berhasil atau gagal) dicatat ke plc_logger supaya semua
-    aktivitas komunikasi dengan PLC bisa ditelusuri kalau ada laporan masalah di lapangan."""
+def modbus_ensure_connected():
+    """Pakai satu koneksi persisten ke PLC: connect() hanya dipanggil kalau socket memang
+    belum/tidak tersambung. Memanggil connect() berulang-ulang (tiap tulis / tiap cek koneksi)
+    bisa menghabiskan slot koneksi Modbus TCP di PLC yang juga dipakai aplikasi lain.
+    Return True kalau tersambung. Perubahan status dicatat ke plc_logger."""
     global _plc_was_connected
 
     if not MODBUS_CLIENT.connected:
-        MODBUS_CLIENT.connect()
+        try:
+            MODBUS_CLIENT.connect()
+        except Exception as e:
+            plc_logger.error(f"connect ke PLC ({MODBUS_IP_PLC}) exception: {e}")
 
-    now_connected = MODBUS_CLIENT.connected
+    now_connected = bool(MODBUS_CLIENT.connected)
     if now_connected != _plc_was_connected:
         if now_connected:
             plc_logger.info(f"Koneksi ke PLC ({MODBUS_IP_PLC}) tersambung.")
         else:
             plc_logger.warning(f"Koneksi ke PLC ({MODBUS_IP_PLC}) GAGAL/terputus.")
         _plc_was_connected = now_connected
+    return now_connected
+
+class ModbusWriteError(Exception):
+    pass
+
+def _modbus_write(kind, address, value, slave=1):
+    """Tulis ke PLC lewat koneksi persisten, cek hasilnya (isError) dan catat ke plc_logger.
+    Raise ModbusWriteError kalau gagal, supaya pemanggil (blok try/except di tiap tombol)
+    menampilkan toast dan langkah berikutnya (mis. set coil setelah tulis register) tidak dijalankan."""
+    if not modbus_ensure_connected():
+        plc_logger.warning(f"Tulis {kind} {address} = {value} dilewati - PLC tidak tersambung.")
+        raise ModbusWriteError(f"PLC tidak tersambung (tulis {kind} {address})")
+
+    try:
+        if kind == 'register':
+            result = MODBUS_CLIENT.write_register(address, value, slave=slave)
+        else:
+            result = MODBUS_CLIENT.write_coil(address, value, slave=slave)
+    except Exception as e:
+        plc_logger.error(f"Tulis {kind} {address} = {value} EXCEPTION: {e}")
+        MODBUS_CLIENT.close()
+        raise ModbusWriteError(f"exception tulis {kind} {address}: {e}") from e
+
+    if result is None or (hasattr(result, 'isError') and result.isError()):
+        plc_logger.error(f"Tulis {kind} {address} = {value} GAGAL: {result}")
+        raise ModbusWriteError(f"PLC menolak tulis {kind} {address}: {result}")
+
+    plc_logger.info(f"Tulis {kind} {address} = {value} OK")
+    return result
+
+def modbus_write_register(address, value, slave=1):
+    return _modbus_write('register', address, int(value), slave=slave)
+
+def modbus_write_coil(address, value, slave=1):
+    return _modbus_write('coil', address, bool(value), slave=slave)
+
+def modbus_read_register(address, count=1, slave=1):
+    """Baca 1 holding register dari PLC lewat koneksi Modbus yang sudah ada (persisten,
+    tidak connect/close di tiap panggilan). Return None kalau pembacaan gagal/error,
+    supaya pemanggil bisa membedakan 'gagal baca dari PLC' dari 'nilai valid tapi di luar rentang'.
+    Setiap percobaan baca (berhasil atau gagal) dicatat ke plc_logger supaya semua
+    aktivitas komunikasi dengan PLC bisa ditelusuri kalau ada laporan masalah di lapangan."""
+    now_connected = modbus_ensure_connected()
 
     reg_name = _REGISTER_NAMES.get(address, str(address))
 
@@ -220,7 +280,14 @@ def modbus_read_register(address, count=1, slave=1):
         plc_logger.warning(f"Baca register {reg_name} ({address}) dilewati - PLC tidak tersambung.")
         return None
 
-    result = MODBUS_CLIENT.read_holding_registers(address, count=count, slave=slave)
+    try:
+        result = MODBUS_CLIENT.read_holding_registers(address, count=count, slave=slave)
+    except Exception as e:
+        plc_logger.error(f"Baca register {reg_name} ({address}) EXCEPTION: {e}")
+        Logger.warning(f"Modbus: exception baca register {address}: {e}")
+        MODBUS_CLIENT.close()
+        return None
+
     if result.isError():
         plc_logger.error(f"Baca register {reg_name} ({address}) GAGAL: {result}")
         Logger.warning(f"Modbus: gagal baca register {address}: {result}")
@@ -601,6 +668,12 @@ class ScreenMain(MDScreen):
                     screen_handbrake_meter.ids.lb_handbrake_r_val.text = " "
                     screen_handbrake_meter.ids.lb_info.text = "Silahkan Tempatkan Kendaraan Anda Pada Tempat yang Sudah Disediakan"
 
+            # Uji rem sedang berjalan: jangan tampilkan sebagai "HASIL PENGUKURAN" dulu.
+            if(self.is_brake_acquiring() and count_starting <= 0):
+                screen_active = screen_brake_meter if self._brake_mode == 'brake' else screen_handbrake_meter
+                screen_active.ids.lb_test_subtitle.text = "SEDANG MENGUKUR"
+                screen_active.ids.lb_info.text = f"Injak dan Tahan Rem Hingga Pengukuran Selesai\nSisa {math.ceil(self.brake_remaining_time())} detik"
+
             if(count_get_data <= 0):
                 if(not flag_play):
                     screen_load_meter.ids.lb_test_result.md_bg_color = colors['Green']['200']
@@ -750,21 +823,15 @@ class ScreenMain(MDScreen):
         global flag_conn_stat, _plc_was_connected
 
         try:
-            MODBUS_CLIENT.connect()
-            flag_conn_stat = MODBUS_CLIENT.connected
-            if flag_conn_stat != _plc_was_connected:
-                if flag_conn_stat:
-                    plc_logger.info(f"Koneksi ke PLC ({MODBUS_IP_PLC}) tersambung.")
-                else:
-                    plc_logger.warning(f"Koneksi ke PLC ({MODBUS_IP_PLC}) GAGAL/terputus.")
-                _plc_was_connected = flag_conn_stat
+            # connect() hanya kalau belum tersambung (lihat modbus_ensure_connected)
+            flag_conn_stat = modbus_ensure_connected()
 
         except Exception as e:
             toast_msg = f'Gagal Memperbaharui Koneksi'
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")
             plc_logger.error(f"regular_update_connection: exception saat cek koneksi PLC: {e}")
-            flag_conn_stat = True
+            flag_conn_stat = False
 
     def unsigned_to_signed(self, val):
         if val >= 32768:
@@ -847,32 +914,30 @@ class ScreenMain(MDScreen):
     #         Logger.error(f"Simulasi Error: {e}")
 
     def regular_get_data(self, dt):
+        """Pengambilan data uji BEBAN (load): COUNT_ACQUISITION kali, tiap GET_DATA_INTERVAL detik.
+        Uji rem & rem parkir tidak lewat sini, tapi lewat start_brake_acquisition()."""
         global count_starting, count_get_data
-        global flag_play, flag_conn_stat, flag_motor_brake
-        global dt_load_flag, dt_brake_flag, dt_handbrake_flag
+        global flag_play, flag_conn_stat
+        global dt_load_flag
         global db_load_left_value, db_load_right_value, db_load_total_value, db_load_flag
-        global db_brake_left_value, db_brake_right_value, db_brake_total_value, db_brake_difference_value, db_brake_flag
-        global db_handbrake_left_value, db_handbrake_right_value, db_handbrake_total_value, db_handbrake_difference_value, db_handbrake_flag
-        global dt_load_total_value, dt_brake_total_value, dt_brake_efficiency_value, dt_brake_difference_value, dt_handbrake_total_value, dt_handbrake_efficiency_value, dt_handbrake_difference_value
+        global dt_load_total_value
         global dt_test_number
 
         try:
             if(count_starting > 0):
-                count_starting -= 1              
+                count_starting -= 1
 
             if(count_get_data > 0):
                 count_get_data -= 1
-                
+
             elif(count_get_data <= 0):
                 flag_play = False
                 Clock.unschedule(self.regular_get_data)
-            
-            load_l_raw = load_r_raw = brake_l_raw = brake_r_raw = None
+
+            load_l_raw = load_r_raw = None
             if flag_conn_stat:
                 load_l_raw = modbus_read_register(REGISTER_DATA_LOAD_L, count=1, slave=1) #V1400
                 load_r_raw = modbus_read_register(REGISTER_DATA_LOAD_R, count=1, slave=1) #V1410
-                brake_l_raw = modbus_read_register(REGISTER_DATA_BRAKE_L, count=1, slave=1) #V1420
-                brake_r_raw = modbus_read_register(REGISTER_DATA_BRAKE_R, count=1, slave=1) #V1430
 
             if self.screen_manager.current == 'screen_load_meter':
                 if load_l_raw is None or load_r_raw is None:
@@ -903,144 +968,237 @@ class ScreenMain(MDScreen):
                     Logger.info(f"{self.screen_manager.current}: DB Load Left = {db_load_left_value[dt_test_number]}, DB Load Right = {db_load_right_value[dt_test_number]}, DB Load Total = {db_load_total_value[dt_test_number]}")
                     Logger.info(f"{self.screen_manager.current}: DB Load Flag = {db_load_flag}")
 
-            if self.screen_manager.current == 'screen_brake_meter':
-                if brake_l_raw is None or brake_r_raw is None:
-                    Logger.warning(f"{self.screen_manager.current}: Gagal baca register brake dari PLC, nilai sumbu {dt_test_number} dipertahankan.")
-                else:
-                    db_brake_left_value[dt_test_number] = int(self.unsigned_to_signed(brake_l_raw))
-                    db_brake_right_value[dt_test_number] = int(self.unsigned_to_signed(brake_r_raw))
-
-                    if db_brake_left_value[dt_test_number] < 0 or db_brake_left_value[dt_test_number] > MAX_BRAKE_DATA:
-                        plc_logger.warning(f"Sumbu {dt_test_number}: BRAKE_L di luar rentang (nilai={db_brake_left_value[dt_test_number]}, batas 0-{MAX_BRAKE_DATA}), dicatat sebagai 0.")
-                    if db_brake_right_value[dt_test_number] < 0 or db_brake_right_value[dt_test_number] > MAX_BRAKE_DATA:
-                        plc_logger.warning(f"Sumbu {dt_test_number}: BRAKE_R di luar rentang (nilai={db_brake_right_value[dt_test_number]}, batas 0-{MAX_BRAKE_DATA}), dicatat sebagai 0.")
-                    db_brake_left_value[dt_test_number] = db_brake_left_value[dt_test_number] if db_brake_left_value[dt_test_number] >= 0 and db_brake_left_value[dt_test_number] <= MAX_BRAKE_DATA else 0
-                    db_brake_right_value[dt_test_number] = db_brake_right_value[dt_test_number] if db_brake_right_value[dt_test_number] >= 0 and db_brake_right_value[dt_test_number] <= MAX_BRAKE_DATA else 0
-
-                    # Initialize total for brake test
-                    db_brake_total_value[dt_test_number] = int(db_brake_left_value[dt_test_number] + db_brake_right_value[dt_test_number])
-
-                    # Efficiency: (total brake / total load) * 100
-                    # if dt_load_total_value > 0:
-                    #     dt_brake_efficiency_value = np.round(
-                    #         (db_brake_total_value[dt_test_number] / dt_load_total_value) * 100, 1
-                    #     )
-                    # else:
-                    #     dt_brake_efficiency_value = 0  # or np.nan, or None
-                    #     Logger.warning(f"{self.screen_manager.current}: dt_load_total_value is zero. Cannot calculate efficiency.")
-                    # Brake difference: |left - right| / load * 100
-
-                    if db_load_total_value[dt_test_number] > 0:
-                        db_brake_difference_value[dt_test_number] = np.round(
-                            (np.abs(db_brake_left_value[dt_test_number] - db_brake_right_value[dt_test_number]) / db_load_total_value[dt_test_number]) * 100, 1
-                        )
-                    else:
-                        db_brake_difference_value[dt_test_number] = 0
-                        Logger.warning(f"{self.screen_manager.current}: db_load_total_value[{dt_test_number}] is zero. Cannot calculate brake difference.")
-
-                    # Aggregate brake totals
-                    dt_brake_total_value = int(np.sum(db_brake_total_value))
-
-                    # Overall efficiency
-                    if dt_load_total_value > 0:
-                        dt_brake_efficiency_value = np.round((dt_brake_total_value / dt_load_total_value) * 100, 1)
-                    else:
-                        dt_brake_efficiency_value = 0.0
-                        Logger.warning(f"{self.screen_manager.current}: dt_load_total_value is zero. Cannot calculate total brake efficiency.")
-
-                    # Overall difference
-                    dt_brake_difference_value = int(np.sum(db_brake_difference_value))
-
-                    # Brake test result status
-                    if(db_brake_difference_value[dt_test_number] <= STANDARD_MAX_DIFFERENCE_BRAKE):
-                        db_brake_flag[dt_test_number] = 1
-                        dt_brake_flag = 1
-                        db_brake_difference_s_flag[dt_test_number] = 1
-                    else:
-                        db_brake_flag[dt_test_number] = 0
-                        dt_brake_flag = 0
-                        db_brake_difference_s_flag[dt_test_number] = 0
-
-                    # Logging
-                    Logger.info(f"{self.screen_manager.current}: DB Brake Left = {db_brake_left_value}, "
-                                f"DB Brake Right = {db_brake_right_value}, "
-                                f"DB Brake Total = {db_brake_total_value}, "
-                                f"DB Brake Difference = {db_brake_difference_value}")
-
-                    Logger.info(f"{self.screen_manager.current}: For test {dt_test_number}: "
-                                f"DB Brake Left = {db_brake_left_value[dt_test_number]}, "
-                                f"DB Brake Right = {db_brake_right_value[dt_test_number]}, "
-                                f"DB Brake Total = {db_brake_total_value[dt_test_number]}, "
-                                f"DB Brake Difference = {db_brake_difference_value[dt_test_number]}")
-                    Logger.info(f"{self.screen_manager.current}: DB Brake Flag = {db_brake_flag}")
-
-            if self.screen_manager.current == 'screen_handbrake_meter':
-                if brake_l_raw is None or brake_r_raw is None:
-                    Logger.warning(f"{self.screen_manager.current}: Gagal baca register handbrake dari PLC, nilai sumbu {dt_test_number} dipertahankan.")
-                else:
-                    db_handbrake_left_value[dt_test_number] = int(self.unsigned_to_signed(brake_l_raw))
-                    db_handbrake_right_value[dt_test_number] = int(self.unsigned_to_signed(brake_r_raw))
-
-                    if db_handbrake_left_value[dt_test_number] < 0 or db_handbrake_left_value[dt_test_number] > MAX_BRAKE_DATA:
-                        plc_logger.warning(f"Sumbu {dt_test_number}: HANDBRAKE_L di luar rentang (nilai={db_handbrake_left_value[dt_test_number]}, batas 0-{MAX_BRAKE_DATA}), dicatat sebagai 0.")
-                    if db_handbrake_right_value[dt_test_number] < 0 or db_handbrake_right_value[dt_test_number] > MAX_BRAKE_DATA:
-                        plc_logger.warning(f"Sumbu {dt_test_number}: HANDBRAKE_R di luar rentang (nilai={db_handbrake_right_value[dt_test_number]}, batas 0-{MAX_BRAKE_DATA}), dicatat sebagai 0.")
-                    db_handbrake_left_value[dt_test_number] = db_handbrake_left_value[dt_test_number] if db_handbrake_left_value[dt_test_number] >= 0 and db_handbrake_left_value[dt_test_number] <= MAX_BRAKE_DATA else 0
-                    db_handbrake_right_value[dt_test_number] = db_handbrake_right_value[dt_test_number] if db_handbrake_right_value[dt_test_number] >= 0 and db_handbrake_right_value[dt_test_number] <= MAX_BRAKE_DATA else 0
-
-                    # Initialize total for handbrake test
-                    db_handbrake_total_value[dt_test_number] = int(db_handbrake_left_value[dt_test_number] + db_handbrake_right_value[dt_test_number])
-
-                    # Handbrake difference: |left - right| / load * 100
-                    if db_load_total_value[dt_test_number] > 0:
-                        db_handbrake_difference_value[dt_test_number] = np.round(
-                            (np.abs(db_handbrake_left_value[dt_test_number] - db_handbrake_right_value[dt_test_number])
-                            / db_load_total_value[dt_test_number]) * 100, 1
-                        )
-                    else:
-                        db_handbrake_difference_value[dt_test_number] = 0
-                        Logger.warning(f"{self.screen_manager.current}: db_load_total_value[{dt_test_number}] is zero. Setting difference to 0.")
-
-                    # Aggregate handbrake totals
-                    dt_handbrake_total_value = int(np.sum(db_handbrake_total_value))
-
-                    # Overall handbrake efficiency
-                    if dt_load_total_value > 0 and float(dt_jbb) > 0:
-                        dt_handbrake_efficiency_value = np.round(
-                            (dt_handbrake_total_value / float(dt_jbb)) * 100, 1
-                        )
-                    else:
-                        dt_handbrake_efficiency_value = 0
-                        Logger.warning(f"{self.screen_manager.current}: dt_load_total_value or dt_jbb is zero. Overall efficiency set to 0.")
-
-                    # Sum of percentage differences? Be careful — summing % can be misleading
-                    dt_handbrake_difference_value = int(np.sum(db_handbrake_difference_value))
-
-                    # HandBrake test result status
-                    if(dt_handbrake_efficiency_value >= get_standard_min_efficiency_handbrake()):
-                        db_handbrake_flag[dt_test_number] = 1
-                        dt_handbrake_flag = 1
-                    else:
-                        db_handbrake_flag[dt_test_number] = 0
-                        dt_handbrake_flag = 0
-
-                    # Logging
-                    Logger.info(f"{self.screen_manager.current}: DB Handbrake Left = {db_handbrake_left_value}, "
-                                f"DB Handbrake Right = {db_handbrake_right_value}, "
-                                f"DB Handbrake Total = {db_handbrake_total_value}, "
-                                f"DB Handbrake Difference = {db_handbrake_difference_value}")
-
-                    Logger.info(f"{self.screen_manager.current}: Test {dt_test_number} - "
-                                f"Handbrake Left = {db_handbrake_left_value[dt_test_number]}, "
-                                f"Right = {db_handbrake_right_value[dt_test_number]}, "
-                                f"Total = {db_handbrake_total_value[dt_test_number]}, "
-                                f"Difference = {db_handbrake_difference_value[dt_test_number]}%")
-                    Logger.info(f"{self.screen_manager.current}: DB Handbrake Flag = {db_handbrake_flag}")
-
         except Exception as e:
             toast_msg = f'Gagal Mengambil Data dari PLC'
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")
+
+    # ------------------------------------------------------------------
+    # Uji REM (rem utama & rem parkir)
+    #
+    # Alur: operator tekan MULAI ->
+    #   (opsional) tunggu BRAKE_START_DELAY detik, tidak dihitung ->
+    #   baca rem kiri & kanan tiap BRAKE_SAMPLE_INTERVAL detik selama BRAKE_ACQUISITION_TIME detik ->
+    #   hasil tiap sisi = rata-rata sampel yang > BRAKE_MIN_VALUE (nilai 0 tidak ikut dirata-rata).
+    # Kiri & kanan dirata-rata terpisah. Tidak ada perintah ke motor di sini.
+    # ------------------------------------------------------------------
+    BRAKE_SCREENS = {'brake': 'screen_brake_meter', 'handbrake': 'screen_handbrake_meter'}
+    BRAKE_MAX_CONSECUTIVE_FAIL = 3
+
+    def is_brake_acquiring(self):
+        return getattr(self, '_brake_active', False)
+
+    def brake_remaining_time(self):
+        if not self.is_brake_acquiring():
+            return 0
+        elapsed = time.monotonic() - self._brake_t0
+        return max(0.0, BRAKE_START_DELAY + BRAKE_ACQUISITION_TIME - elapsed)
+
+    def start_brake_acquisition(self, mode):
+        global flag_play, count_starting, count_get_data
+
+        Clock.unschedule(self.regular_get_brake_data)
+        self._brake_mode = mode
+        self._brake_t0 = time.monotonic()
+        self._brake_samples_l = []
+        self._brake_samples_r = []
+        self._brake_read_count = 0
+        self._brake_read_fail = 0
+        self._brake_consecutive_fail = 0
+        self._brake_active = True
+
+        self.apply_brake_result(mode, 0, 0)  # kosongkan hasil sumbu ini dulu
+
+        flag_play = True
+        count_starting = math.ceil(BRAKE_START_DELAY) if BRAKE_START_DELAY > 0 else 0
+        count_get_data = 1  # supaya tampilan hasil dikosongkan selama pengukuran
+        Clock.schedule_interval(self.regular_get_brake_data, BRAKE_SAMPLE_INTERVAL)
+        Logger.info(f"{self.BRAKE_SCREENS[mode]}: Mulai uji {mode} sumbu {dt_test_number + 1} "
+                    f"(jeda {BRAKE_START_DELAY}s, ukur {BRAKE_ACQUISITION_TIME}s, interval {BRAKE_SAMPLE_INTERVAL}s, min {BRAKE_MIN_VALUE})")
+
+    def stop_brake_acquisition(self):
+        global flag_play, count_starting, count_get_data
+
+        Clock.unschedule(self.regular_get_brake_data)
+        self._brake_active = False
+        flag_play = False
+        count_starting = 0
+        count_get_data = 0
+
+    def brake_average(self):
+        # Filter (BRAKE_MIN_VALUE, MAX_BRAKE_DATA) berlaku pada nilai mentah PLC; pengali diterapkan pada rata-ratanya.
+        multiplier = BRAKE_MULTIPLIER if self._brake_mode == 'brake' else HANDBRAKE_MULTIPLIER
+        def avg(samples):
+            return int(round(sum(samples) / len(samples) * multiplier)) if samples else 0
+        return avg(self._brake_samples_l), avg(self._brake_samples_r)
+
+    def read_brake_sample(self):
+        """Satu kali baca rem kiri & kanan. Return False kalau pembacaan gagal."""
+        global flag_conn_stat
+
+        if not flag_conn_stat:
+            return False
+
+        l_raw = modbus_read_register(REGISTER_DATA_BRAKE_L, count=1, slave=1) #V1420
+        r_raw = modbus_read_register(REGISTER_DATA_BRAKE_R, count=1, slave=1) #V1430
+        self._brake_read_count += 1
+        if l_raw is None or r_raw is None:
+            self._brake_read_fail += 1
+            return False
+
+        for raw, samples, side in ((l_raw, self._brake_samples_l, 'KIRI'), (r_raw, self._brake_samples_r, 'KANAN')):
+            value = int(self.unsigned_to_signed(raw))
+            if value > MAX_BRAKE_DATA:
+                plc_logger.warning(f"Sumbu {dt_test_number}: REM {side} di luar rentang (nilai={value}, batas 0-{MAX_BRAKE_DATA}), sampel dibuang.")
+                continue
+            if value > BRAKE_MIN_VALUE:
+                samples.append(value)
+        return True
+
+    def regular_get_brake_data(self, dt):
+        global count_starting, dt_test_number
+
+        mode = self._brake_mode
+        try:
+            # Operator pindah layar / ganti sumbu di tengah pengukuran -> batalkan.
+            if self.screen_manager.current != self.BRAKE_SCREENS[mode]:
+                Logger.info(f"{self.BRAKE_SCREENS[mode]}: Uji {mode} dibatalkan karena pindah layar.")
+                self.stop_brake_acquisition()
+                return
+
+            elapsed = time.monotonic() - self._brake_t0
+
+            if elapsed < BRAKE_START_DELAY:
+                count_starting = max(1, math.ceil(BRAKE_START_DELAY - elapsed))
+                return
+            count_starting = 0
+
+            if elapsed <= BRAKE_START_DELAY + BRAKE_ACQUISITION_TIME:
+                if self.read_brake_sample():
+                    self._brake_consecutive_fail = 0
+                else:
+                    self._brake_consecutive_fail += 1
+                    if self._brake_consecutive_fail >= self.BRAKE_MAX_CONSECUTIVE_FAIL:
+                        self.stop_brake_acquisition()
+                        self.apply_brake_result(mode, 0, 0)
+                        toast('Gagal membaca data rem dari PLC, silakan ulangi')
+                        plc_logger.warning(f"Uji {mode} sumbu {dt_test_number + 1} dibatalkan: {self._brake_consecutive_fail} pembacaan gagal berturut-turut.")
+                        return
+                avg_l, avg_r = self.brake_average()
+                self.apply_brake_result(mode, avg_l, avg_r)  # tampilkan rata-rata sementara
+                return
+
+            # Waktu pengukuran habis -> kunci hasil.
+            self.stop_brake_acquisition()
+            avg_l, avg_r = self.brake_average()
+            self.apply_brake_result(mode, avg_l, avg_r, log=True)
+            plc_logger.info(f"Uji {mode} sumbu {dt_test_number + 1}: {self._brake_read_count} pembacaan ({self._brake_read_fail} gagal), "
+                            f"sampel dipakai kiri={len(self._brake_samples_l)} kanan={len(self._brake_samples_r)}, "
+                            f"rata-rata kiri={avg_l} kanan={avg_r}")
+            if not self._brake_samples_l and not self._brake_samples_r:
+                toast('Tidak ada gaya rem terbaca, silakan ulangi')
+
+        except Exception as e:
+            self.stop_brake_acquisition()
+            toast_msg = f'Gagal Mengambil Data Rem dari PLC'
+            toast(toast_msg)
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
+
+    def apply_brake_result(self, mode, left, right, log=False):
+        """Simpan nilai rem kiri/kanan sumbu aktif lalu hitung ulang selisih, efisiensi & status."""
+        global db_load_total_value, dt_load_total_value, dt_jbb
+        global db_brake_left_value, db_brake_right_value, db_brake_total_value, db_brake_difference_value, db_brake_flag, db_brake_difference_s_flag
+        global db_handbrake_left_value, db_handbrake_right_value, db_handbrake_total_value, db_handbrake_difference_value, db_handbrake_flag
+        global dt_brake_total_value, dt_brake_efficiency_value, dt_brake_difference_value, dt_brake_flag
+        global dt_handbrake_total_value, dt_handbrake_efficiency_value, dt_handbrake_difference_value, dt_handbrake_flag
+        global dt_test_number
+
+        n = dt_test_number
+        screen_name = self.BRAKE_SCREENS[mode]
+
+        if mode == 'brake':
+            db_brake_left_value[n] = left
+            db_brake_right_value[n] = right
+            db_brake_total_value[n] = int(left + right)
+
+            # Brake difference: |left - right| / load * 100
+            if db_load_total_value[n] > 0:
+                db_brake_difference_value[n] = np.round((np.abs(left - right) / db_load_total_value[n]) * 100, 1)
+            else:
+                db_brake_difference_value[n] = 0
+                if log:
+                    Logger.warning(f"{screen_name}: db_load_total_value[{n}] is zero. Cannot calculate brake difference.")
+
+            dt_brake_total_value = int(np.sum(db_brake_total_value))
+
+            # Overall efficiency: total brake / total load * 100
+            if dt_load_total_value > 0:
+                dt_brake_efficiency_value = np.round((dt_brake_total_value / dt_load_total_value) * 100, 1)
+            else:
+                dt_brake_efficiency_value = 0.0
+                if log:
+                    Logger.warning(f"{screen_name}: dt_load_total_value is zero. Cannot calculate total brake efficiency.")
+
+            dt_brake_difference_value = int(np.sum(db_brake_difference_value))
+
+            if(db_brake_difference_value[n] <= STANDARD_MAX_DIFFERENCE_BRAKE):
+                db_brake_flag[n] = 1
+                dt_brake_flag = 1
+                db_brake_difference_s_flag[n] = 1
+            else:
+                db_brake_flag[n] = 0
+                dt_brake_flag = 0
+                db_brake_difference_s_flag[n] = 0
+
+            if log:
+                Logger.info(f"{screen_name}: DB Brake Left = {db_brake_left_value}, "
+                            f"DB Brake Right = {db_brake_right_value}, "
+                            f"DB Brake Total = {db_brake_total_value}, "
+                            f"DB Brake Difference = {db_brake_difference_value}")
+                Logger.info(f"{screen_name}: DB Brake Flag = {db_brake_flag}")
+
+        else:
+            db_handbrake_left_value[n] = left
+            db_handbrake_right_value[n] = right
+            db_handbrake_total_value[n] = int(left + right)
+
+            # Handbrake difference: |left - right| / load * 100
+            if db_load_total_value[n] > 0:
+                db_handbrake_difference_value[n] = np.round((np.abs(left - right) / db_load_total_value[n]) * 100, 1)
+            else:
+                db_handbrake_difference_value[n] = 0
+                if log:
+                    Logger.warning(f"{screen_name}: db_load_total_value[{n}] is zero. Setting difference to 0.")
+
+            dt_handbrake_total_value = int(np.sum(db_handbrake_total_value))
+
+            # Overall handbrake efficiency: total handbrake / JBB * 100
+            try:
+                jbb = float(dt_jbb)
+            except (TypeError, ValueError):
+                jbb = 0
+            if dt_load_total_value > 0 and jbb > 0:
+                dt_handbrake_efficiency_value = np.round((dt_handbrake_total_value / jbb) * 100, 1)
+            else:
+                dt_handbrake_efficiency_value = 0
+                if log:
+                    Logger.warning(f"{screen_name}: dt_load_total_value or dt_jbb is zero. Overall efficiency set to 0.")
+
+            dt_handbrake_difference_value = int(np.sum(db_handbrake_difference_value))
+
+            if(dt_handbrake_efficiency_value >= get_standard_min_efficiency_handbrake()):
+                db_handbrake_flag[n] = 1
+                dt_handbrake_flag = 1
+            else:
+                db_handbrake_flag[n] = 0
+                dt_handbrake_flag = 0
+
+            if log:
+                Logger.info(f"{screen_name}: DB Handbrake Left = {db_handbrake_left_value}, "
+                            f"DB Handbrake Right = {db_handbrake_right_value}, "
+                            f"DB Handbrake Total = {db_handbrake_total_value}, "
+                            f"DB Handbrake Difference = {db_handbrake_difference_value}")
+                Logger.info(f"{screen_name}: DB Handbrake Flag = {db_handbrake_flag}")
 
     def exec_reload_database(self):
         global mydb
@@ -1292,9 +1450,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1722, 1, slave=1) #V1210
-                MODBUS_CLIENT.write_coil(3093, True, slave=1) #M21
+                modbus_write_register(1722, 1, slave=1) #V1210
+                modbus_write_coil(3093, True, slave=1) #M21
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_l_start data to PLC Slave"
             toast(toast_msg)
@@ -1304,31 +1461,34 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3093, False, slave=1) #M21
+                modbus_write_coil(3093, False, slave=1) #M21
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_l_start data to PLC Slave"
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}") 
 
+    # Urutan kalibrasi sesuai manual Haiwell H02WG (CH1 Slot1 CR38/39/41):
+    #   START/NOL -> tulis 1 ke CR kalibrasi: masuk mode kalibrasi + nol-kan berat saat ini (tanpa beban)
+    #   NILAI 1   -> berat beban standar 1 ke CR segmen 1
+    #   NILAI 2   -> berat beban standar 2 ke CR segmen 2 (opsional)
+    #   STOP      -> tulis 2 ke CR kalibrasi: akhiri & simpan kalibrasi
+    # Dulu tombol NOL menulis 0 ke segmen 1 sehingga segmen 1 = titik nol (segmen tanpa rentang).
     def exec_calibrate_load_l_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1724, 0, slave=1) #V1212
-                MODBUS_CLIENT.write_coil(3094, True, slave=1) #M22
+                modbus_write_register(1722, 1, slave=1) #V1210 (sama dengan START: masuk mode kalibrasi & nol-kan)
+                modbus_write_coil(3093, True, slave=1) #M21
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_l_zero data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_load_l_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3094, False, slave=1) # M22
+                modbus_write_coil(3093, False, slave=1) #M21
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_l_zero data to PLC Slave"
             toast(toast_msg)
@@ -1338,20 +1498,18 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1726, int(self.ids.tx_calibrate_load_l_value1.text), slave=1) #V1214
-                MODBUS_CLIENT.write_coil(3095, True, slave=1) #M23
+                modbus_write_register(1724, int(self.ids.tx_calibrate_load_l_value1.text), slave=1) #V1212 -> segmen 1
+                modbus_write_coil(3094, True, slave=1) #M22
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_l_value1 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_load_l_value1(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3095, False, slave=1) # M23
+                modbus_write_coil(3094, False, slave=1) #M22
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_l_value1 data to PLC Slave"
             toast(toast_msg)
@@ -1361,20 +1519,18 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1728, int(self.ids.tx_calibrate_load_l_value2.text), slave=1) #V1216
-                MODBUS_CLIENT.write_coil(3096, True, slave=1) #M24
+                modbus_write_register(1726, int(self.ids.tx_calibrate_load_l_value2.text), slave=1) #V1214 -> segmen 2
+                modbus_write_coil(3095, True, slave=1) #M23
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_l_value2 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_load_l_value2(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3096, False, slave=1) # M24
+                modbus_write_coil(3095, False, slave=1) #M23
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_l_value2 data to PLC Slave"
             toast(toast_msg)
@@ -1384,9 +1540,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1730, 2, slave=1) #V1218
-                MODBUS_CLIENT.write_coil(3097, True, slave=1) #M25
+                modbus_write_register(1730, 2, slave=1) #V1218
+                modbus_write_coil(3097, True, slave=1) #M25
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_l_stop data to PLC Slave"
             toast(toast_msg)
@@ -1396,8 +1551,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3097, False, slave=1) # M25
+                modbus_write_coil(3097, False, slave=1) # M25
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_l_stop data to PLC Slave"
             toast(toast_msg)
@@ -1407,9 +1561,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1752, 1, slave=1) #V1240
-                MODBUS_CLIENT.write_coil(3193, True, slave=1) #M121
+                modbus_write_register(1752, 1, slave=1) #V1240
+                modbus_write_coil(3193, True, slave=1) #M121
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_r_start data to PLC Slave"
             toast(toast_msg)
@@ -1419,54 +1572,55 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3193, False, slave=1) # M121
+                modbus_write_coil(3193, False, slave=1) # M121
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_r_start data to PLC Slave"
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")
 
+    # Urutan kalibrasi sesuai manual Haiwell H02WG (CH2 Slot1 CR102/103/105):
+    #   START/NOL -> tulis 1 ke CR kalibrasi: masuk mode kalibrasi + nol-kan berat saat ini (tanpa beban)
+    #   NILAI 1   -> berat beban standar 1 ke CR segmen 1
+    #   NILAI 2   -> berat beban standar 2 ke CR segmen 2 (opsional)
+    #   STOP      -> tulis 2 ke CR kalibrasi: akhiri & simpan kalibrasi
+    # Dulu tombol NOL menulis 0 ke segmen 1 sehingga segmen 1 = titik nol (segmen tanpa rentang).
     def exec_calibrate_load_r_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1754, 0, slave=1) #V1242
-                MODBUS_CLIENT.write_coil(3194, True, slave=1) #M122
+                modbus_write_register(1752, 1, slave=1) #V1240 (sama dengan START: masuk mode kalibrasi & nol-kan)
+                modbus_write_coil(3193, True, slave=1) #M121
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_r_zero data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_load_r_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3194, False, slave=1) # M122
+                modbus_write_coil(3193, False, slave=1) #M121
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_r_zero data to PLC Slave"
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")
-            
+
     def exec_calibrate_load_r_value1(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1756, int(self.ids.tx_calibrate_load_r_value1.text), slave=1) #V1244
-                MODBUS_CLIENT.write_coil(3195, True, slave=1) #M123
+                modbus_write_register(1754, int(self.ids.tx_calibrate_load_r_value1.text), slave=1) #V1242 -> segmen 1
+                modbus_write_coil(3194, True, slave=1) #M122
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_r_value1 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_load_r_value1(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3195, False, slave=1) # M123
+                modbus_write_coil(3194, False, slave=1) #M122
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_r_value1 data to PLC Slave"
             toast(toast_msg)
@@ -1476,20 +1630,18 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1758, int(self.ids.tx_calibrate_load_r_value2.text), slave=1) #V1246
-                MODBUS_CLIENT.write_coil(3196, True, slave=1) #M124
+                modbus_write_register(1756, int(self.ids.tx_calibrate_load_r_value2.text), slave=1) #V1244 -> segmen 2
+                modbus_write_coil(3195, True, slave=1) #M123
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_r_value2 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_load_r_value2(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3196, False, slave=1) # M124
+                modbus_write_coil(3195, False, slave=1) #M123
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_r_value2 data to PLC Slave"
             toast(toast_msg)
@@ -1499,9 +1651,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1760, 2, slave=1) #V1248
-                MODBUS_CLIENT.write_coil(3197, True, slave=1) #M125
+                modbus_write_register(1760, 2, slave=1) #V1248
+                modbus_write_coil(3197, True, slave=1) #M125
         except Exception as e:
             toast_msg = f"error send exec_calibrate_load_r_stop data to PLC Slave"
             toast(toast_msg)
@@ -1511,8 +1662,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3197, False, slave=1) # M125
+                modbus_write_coil(3197, False, slave=1) # M125
         except Exception as e:
             toast_msg = f"error send rel_calibrate_load_r_stop data to PLC Slave"
             toast(toast_msg)
@@ -1522,9 +1672,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1782, 1, slave=1) #V1270
-                MODBUS_CLIENT.write_coil(3293, True, slave=1) #M221
+                modbus_write_register(1782, 1, slave=1) #V1270
+                modbus_write_coil(3293, True, slave=1) #M221
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_l_start data to PLC Slave"
             toast(toast_msg)
@@ -1534,31 +1683,34 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3293, False, slave=1) # M221
+                modbus_write_coil(3293, False, slave=1) # M221
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_l_start data to PLC Slave"
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")
 
+    # Urutan kalibrasi sesuai manual Haiwell H02WG (CH3 Slot2 CR38/39/41):
+    #   START/NOL -> tulis 1 ke CR kalibrasi: masuk mode kalibrasi + nol-kan berat saat ini (tanpa beban)
+    #   NILAI 1   -> berat beban standar 1 ke CR segmen 1
+    #   NILAI 2   -> berat beban standar 2 ke CR segmen 2 (opsional)
+    #   STOP      -> tulis 2 ke CR kalibrasi: akhiri & simpan kalibrasi
+    # Dulu tombol NOL menulis 0 ke segmen 1 sehingga segmen 1 = titik nol (segmen tanpa rentang).
     def exec_calibrate_brake_l_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1784, 0, slave=1) #V1272
-                MODBUS_CLIENT.write_coil(3294, True, slave=1) #M222
+                modbus_write_register(1782, 1, slave=1) #V1270 (sama dengan START: masuk mode kalibrasi & nol-kan)
+                modbus_write_coil(3293, True, slave=1) #M221
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_l_zero data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_brake_l_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3294, False, slave=1) # M222
+                modbus_write_coil(3293, False, slave=1) #M221
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_l_zero data to PLC Slave"
             toast(toast_msg)
@@ -1568,20 +1720,18 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1786, int(self.ids.tx_calibrate_brake_l_value1.text), slave=1) #V1274
-                MODBUS_CLIENT.write_coil(3295, True, slave=1) #M223
+                modbus_write_register(1784, int(self.ids.tx_calibrate_brake_l_value1.text), slave=1) #V1272 -> segmen 1
+                modbus_write_coil(3294, True, slave=1) #M222
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_l_value1 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_brake_l_value1(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3295, False, slave=1) # M223
+                modbus_write_coil(3294, False, slave=1) #M222
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_l_value1 data to PLC Slave"
             toast(toast_msg)
@@ -1591,20 +1741,18 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1788, int(self.ids.tx_calibrate_brake_l_value2.text), slave=1) #V1276
-                MODBUS_CLIENT.write_coil(3296, True, slave=1) #M224
+                modbus_write_register(1786, int(self.ids.tx_calibrate_brake_l_value2.text), slave=1) #V1274 -> segmen 2
+                modbus_write_coil(3295, True, slave=1) #M223
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_l_value2 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_brake_l_value2(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3296, False, slave=1) # M224
+                modbus_write_coil(3295, False, slave=1) #M223
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_l_value2 data to PLC Slave"
             toast(toast_msg)
@@ -1614,9 +1762,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1790, 2, slave=1) #V1278
-                MODBUS_CLIENT.write_coil(3297, True, slave=1) #2M25
+                modbus_write_register(1790, 2, slave=1) #V1278
+                modbus_write_coil(3297, True, slave=1) #2M25
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_l_stop data to PLC Slave"
             toast(toast_msg)
@@ -1626,8 +1773,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3297, False, slave=1) # M225
+                modbus_write_coil(3297, False, slave=1) # M225
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_l_stop data to PLC Slave"
             toast(toast_msg)
@@ -1637,9 +1783,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1812, 1, slave=1) #V1300
-                MODBUS_CLIENT.write_coil(3393, True, slave=1) #M321
+                modbus_write_register(1812, 1, slave=1) #V1300
+                modbus_write_coil(3393, True, slave=1) #M321
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_r_start data to PLC Slave"
             toast(toast_msg)
@@ -1649,54 +1794,55 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3393, False, slave=1) # M321
+                modbus_write_coil(3393, False, slave=1) # M321
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_r_start data to PLC Slave"
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")
 
+    # Urutan kalibrasi sesuai manual Haiwell H02WG (CH4 Slot2 CR102/103/105):
+    #   START/NOL -> tulis 1 ke CR kalibrasi: masuk mode kalibrasi + nol-kan berat saat ini (tanpa beban)
+    #   NILAI 1   -> berat beban standar 1 ke CR segmen 1
+    #   NILAI 2   -> berat beban standar 2 ke CR segmen 2 (opsional)
+    #   STOP      -> tulis 2 ke CR kalibrasi: akhiri & simpan kalibrasi
+    # Dulu tombol NOL menulis 0 ke segmen 1 sehingga segmen 1 = titik nol (segmen tanpa rentang).
     def exec_calibrate_brake_r_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1814, 0, slave=1) #V1302
-                MODBUS_CLIENT.write_coil(3394, True, slave=1) #M322
+                modbus_write_register(1812, 1, slave=1) #V1300 (sama dengan START: masuk mode kalibrasi & nol-kan)
+                modbus_write_coil(3393, True, slave=1) #M321
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_r_zero data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_brake_r_zero(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3394, False, slave=1) # M322
+                modbus_write_coil(3393, False, slave=1) #M321
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_r_zero data to PLC Slave"
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")
-            
+
     def exec_calibrate_brake_r_value1(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1816, int(self.ids.tx_calibrate_brake_r_value1.text), slave=1) #V1304
-                MODBUS_CLIENT.write_coil(3395, True, slave=1) #M123
+                modbus_write_register(1814, int(self.ids.tx_calibrate_brake_r_value1.text), slave=1) #V1302 -> segmen 1
+                modbus_write_coil(3394, True, slave=1) #M322
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_r_value1 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_brake_r_value1(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3395, False, slave=1) # M323
+                modbus_write_coil(3394, False, slave=1) #M322
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_r_value1 data to PLC Slave"
             toast(toast_msg)
@@ -1706,20 +1852,18 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1818, int(int(self.ids.tx_calibrate_brake_r_value2.text)), slave=1) #V1306
-                MODBUS_CLIENT.write_coil(3396, True, slave=1) #M324
+                modbus_write_register(1816, int(self.ids.tx_calibrate_brake_r_value2.text), slave=1) #V1304 -> segmen 2
+                modbus_write_coil(3395, True, slave=1) #M323
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_r_value2 data to PLC Slave"
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def rel_calibrate_brake_r_value2(self):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3396, False, slave=1) # M324
+                modbus_write_coil(3395, False, slave=1) #M323
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_r_value2 data to PLC Slave"
             toast(toast_msg)
@@ -1729,9 +1873,8 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1820, 2, slave=1) #V1308
-                MODBUS_CLIENT.write_coil(3397, True, slave=1) #M325
+                modbus_write_register(1820, 2, slave=1) #V1308
+                modbus_write_coil(3397, True, slave=1) #M325
         except Exception as e:
             toast_msg = f"error send exec_calibrate_brake_r_stop data to PLC Slave"
             toast(toast_msg)
@@ -1741,8 +1884,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3397, False, slave=1) # M325
+                modbus_write_coil(3397, False, slave=1) # M325
         except Exception as e:
             toast_msg = f"error send rel_calibrate_brake_r_stop data to PLC Slave"
             toast(toast_msg)
@@ -1755,8 +1897,7 @@ class ScreenCalibration(MDScreen):
         flag_motor_brake = True
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3075, True, slave=1) #M3
+                modbus_write_coil(3075, True, slave=1) #M3
         except Exception as e:
             toast_msg = f"error send exec_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -1768,8 +1909,7 @@ class ScreenCalibration(MDScreen):
 
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3075, False, slave=1) #M3
+                modbus_write_coil(3075, False, slave=1) #M3
         except Exception as e:
             toast_msg = f"error send rel_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -1782,8 +1922,7 @@ class ScreenCalibration(MDScreen):
         flag_motor_brake = False
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3076, True, slave=1) #M4
+                modbus_write_coil(3076, True, slave=1) #M4
         except Exception as e:
             toast_msg = f"error send exec_motor_brake_off data to PLC Slave"
             toast(toast_msg)
@@ -1795,8 +1934,7 @@ class ScreenCalibration(MDScreen):
 
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3076, False, slave=1) #M4
+                modbus_write_coil(3076, False, slave=1) #M4
         except Exception as e:
             toast_msg = f"error send rel_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -2437,8 +2575,7 @@ class ScreenBrakeMeter(MDScreen):
         flag_motor_brake = True
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3075, True, slave=1) #M3
+                modbus_write_coil(3075, True, slave=1) #M3
         except Exception as e:
             toast_msg = f"error send exec_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -2450,8 +2587,7 @@ class ScreenBrakeMeter(MDScreen):
 
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3075, False, slave=1) #M3
+                modbus_write_coil(3075, False, slave=1) #M3
         except Exception as e:
             toast_msg = f"error send rel_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -2464,8 +2600,7 @@ class ScreenBrakeMeter(MDScreen):
         flag_motor_brake = False
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3076, True, slave=1) #M4
+                modbus_write_coil(3076, True, slave=1) #M4
         except Exception as e:
             toast_msg = f"error send exec_motor_brake_off data to PLC Slave"
             toast(toast_msg)
@@ -2477,8 +2612,7 @@ class ScreenBrakeMeter(MDScreen):
 
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3076, False, slave=1) #M4
+                modbus_write_coil(3076, False, slave=1) #M4
         except Exception as e:
             toast_msg = f"error send rel_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -2491,17 +2625,12 @@ class ScreenBrakeMeter(MDScreen):
 
         screen_main = self.screen_manager.get_screen('screen_main')
 
-        count_starting = COUNT_STARTING
-        count_get_data = COUNT_ACQUISITION
-        db_brake_left_value[dt_test_number] = 0
-        db_brake_right_value[dt_test_number] = 0
+        if(flag_play):
+            return
         self.ids.bt_reload.disabled = True
         self.ids.lb_brake_l_val.text = "..."
         self.ids.lb_brake_r_val.text = " "
-
-        if(not flag_play):
-            Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
-            flag_play = True
+        screen_main.start_brake_acquisition('brake')
 
     def exec_navigate_back(self):
         global flag_play        
@@ -2551,8 +2680,7 @@ class ScreenHandbrakeMeter(MDScreen):
         flag_motor_brake = True
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3075, True, slave=1) #M3
+                modbus_write_coil(3075, True, slave=1) #M3
         except Exception as e:
             toast_msg = f"error send exec_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -2564,8 +2692,7 @@ class ScreenHandbrakeMeter(MDScreen):
 
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3075, False, slave=1) #M3
+                modbus_write_coil(3075, False, slave=1) #M3
         except Exception as e:
             toast_msg = f"error send rel_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -2578,8 +2705,7 @@ class ScreenHandbrakeMeter(MDScreen):
         flag_motor_brake = False
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3076, True, slave=1) #M4
+                modbus_write_coil(3076, True, slave=1) #M4
         except Exception as e:
             toast_msg = f"error send exec_motor_brake_off data to PLC Slave"
             toast(toast_msg)
@@ -2591,8 +2717,7 @@ class ScreenHandbrakeMeter(MDScreen):
 
         try:
             if flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3076, False, slave=1) #M4
+                modbus_write_coil(3076, False, slave=1) #M4
         except Exception as e:
             toast_msg = f"error send rel_motor_brake_on data to PLC Slave"
             toast(toast_msg)
@@ -2605,17 +2730,12 @@ class ScreenHandbrakeMeter(MDScreen):
 
         screen_main = self.screen_manager.get_screen('screen_main')
 
-        count_starting = COUNT_STARTING
-        count_get_data = COUNT_ACQUISITION
-        db_handbrake_left_value[dt_test_number] = 0
-        db_handbrake_right_value[dt_test_number] = 0
+        if(flag_play):
+            return
         self.ids.bt_reload.disabled = True
         self.ids.lb_handbrake_l_val.text = "..."
         self.ids.lb_handbrake_r_val.text = " "
-
-        if(not flag_play):
-            Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
-            flag_play = True
+        screen_main.start_brake_acquisition('handbrake')
 
     def exec_navigate_back(self):
         global flag_play        
@@ -3303,7 +3423,79 @@ class ScreenResume(MDScreen):
 class RootScreen(ScreenManager):
     pass             
 
+# ------------------------------------------------------------------
+# Logo perusahaan (pengganti logo TRB) diambil dari database: web_sistem.logo_company (MEDIUMBLOB).
+# Disimpan sebagai cache di %LOCALAPPDATA% supaya tetap tampil saat database tidak bisa diakses.
+# Kalau database & cache tidak ada, pakai logo bawaan assets/images/logo-trb.png.
+# ------------------------------------------------------------------
+LOGO_COMPANY_DEFAULT = 'assets/images/logo-trb.png'
+LOGO_COMPANY_CACHE_DIR = os.path.join(os.getenv('LOCALAPPDATA') or application_path, 'VIIMS-LoadBrakeMeter', 'logo')
+
+def _logo_image_ext(data):
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return '.png'
+    if data[:3] == b'\xff\xd8\xff':
+        return '.jpg'
+    return None
+
+def get_cached_logo_company():
+    """Path logo cache terbaru, atau None kalau belum ada."""
+    try:
+        files = [os.path.join(LOGO_COMPANY_CACHE_DIR, f) for f in os.listdir(LOGO_COMPANY_CACHE_DIR)
+                 if f.startswith('logo_company_')]
+        return max(files, key=os.path.getmtime) if files else None
+    except OSError:
+        return None
+
+def fetch_logo_company():
+    """Ambil logo dari database lalu simpan ke cache. Return path file, atau None kalau gagal/kosong."""
+    conn = None
+    try:
+        conn = mysql.connector.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME, connection_timeout=5)
+        cursor = conn.cursor()
+        cursor.execute("SELECT logo_company FROM web_sistem WHERE logo_company IS NOT NULL ORDER BY id LIMIT 1")
+        row = cursor.fetchone()
+        if not row or not row[0]:
+            Logger.info("Logo: web_sistem.logo_company kosong, pakai logo bawaan.")
+            return None
+        data = bytes(row[0])
+        ext = _logo_image_ext(data)
+        if ext is None:
+            Logger.warning("Logo: isi web_sistem.logo_company bukan PNG/JPG, diabaikan.")
+            return None
+
+        # Nama file memakai hash isi gambar: kalau logo di database diganti, path berubah
+        # sehingga Kivy tidak menampilkan gambar lama dari cache-nya.
+        os.makedirs(LOGO_COMPANY_CACHE_DIR, exist_ok=True)
+        path = os.path.join(LOGO_COMPANY_CACHE_DIR, f"logo_company_{hashlib.md5(data).hexdigest()[:12]}{ext}")
+        if not os.path.exists(path):
+            tmp = path + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, path)
+        os.utime(path, None)
+        for f in os.listdir(LOGO_COMPANY_CACHE_DIR):
+            old = os.path.join(LOGO_COMPANY_CACHE_DIR, f)
+            if f.startswith('logo_company_') and old != path:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        return path
+    except Exception as e:
+        Logger.warning(f"Logo: gagal ambil logo dari database ({e}), pakai cache/bawaan.")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 class LoadBrakeMeterApp(MDApp):
+    # Dipakai di semua file .kv: source: app.logo_company
+    logo_company = StringProperty(LOGO_COMPANY_DEFAULT)
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         Window.bind(on_resize=self.on_window_resize)
@@ -3315,6 +3507,11 @@ class LoadBrakeMeterApp(MDApp):
         self.theme_cls.accent_palette = "Blue"
         self.theme_cls.theme_style = "Light"
         self.icon = 'assets/images/logo-load-app.png'
+
+        # Tampilkan logo cache dulu (kalau ada), lalu perbarui dari database di background
+        # supaya aplikasi tidak menunggu koneksi database saat dibuka.
+        self.logo_company = get_cached_logo_company() or LOGO_COMPANY_DEFAULT
+        threading.Thread(target=self._load_logo_company, daemon=True).start()
         window_size_y = Window.size[0]
         window_size_x = Window.size[1]
         self.set_dynamic_fonts(Window.size)
@@ -3370,6 +3567,11 @@ class LoadBrakeMeterApp(MDApp):
         Window.fullscreen = 'auto'
         Builder.load_file('main.kv')
         return RootScreen()
+
+    def _load_logo_company(self):
+        path = fetch_logo_company()
+        if path:
+            Clock.schedule_once(lambda dt: setattr(self, 'logo_company', path))
 
     def on_window_resize(self, window, width, height):
         Logger.info(f"Window size: {width}x{height}")
